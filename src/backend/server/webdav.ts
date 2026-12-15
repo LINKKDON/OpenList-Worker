@@ -40,6 +40,7 @@ import { buildWebDavPropfindResponse } from "../internal/webdav/webdav"
 import { safeErrorMessage } from "../pkg/errs"
 import { encodeDownloadPath } from "../pkg/path"
 import { appendDownloadSignToRawUrl } from "../pkg/sign"
+import { rawRouter } from "./raw"
 
 /**
  * WebDAV 协议服务（挂载于 /dav/*）。
@@ -109,6 +110,43 @@ async function webdavAuth(
     return auth ? { user: auth.user, metaPassword: "" } : null
   }
   return null
+}
+
+/**
+ * 在当前 WebDAV 请求内把下载交给 rawRouter，直接返回它的响应（文件内容、206，
+ * 或上游直链的 302），而不是让客户端再跳一次本服务的 /api/p、/api/d。
+ * 只转发与下载相关的请求头，不转发 Authorization。
+ */
+const RAW_FORWARD_HEADERS = [
+  "range",
+  "if-range",
+  "if-match",
+  "if-none-match",
+  "if-modified-since",
+  "if-unmodified-since",
+  "accept",
+  "accept-encoding",
+  "user-agent",
+]
+
+async function dispatchRawDownload(c: any, target: string): Promise<Response> {
+  const headers = new Headers()
+  for (const name of RAW_FORWARD_HEADERS) {
+    const value = c.req.header(name)
+    if (value) headers.set(name, value)
+  }
+  let executionCtx: any
+  try {
+    executionCtx = c.executionCtx
+  } catch {
+    executionCtx = undefined
+  }
+  const url = new URL(target, c.req.url).toString()
+  return rawRouter.fetch(
+    new Request(url, { method: c.req.method, headers }),
+    c.env,
+    executionCtx,
+  )
 }
 
 /** WebDAV 挂载前缀。必须与 index.ts 里 `app.route("/dav", webdavRouter)` 一致。 */
@@ -343,9 +381,11 @@ webdavRouter.all("/*", async (c) => {
         if (await deniedByMetaRead(c, user, actualPath, metaPassword)) {
           return metaForbidden(c)
         }
-        const depth = c.req.header("Depth") || "1"
         const res = await listItems(actualPath, ctx)
-        const items = (res.content || []).map((it: any) => ({
+        // XML 生成器会写入目录自身，Depth: 0 时只需省略子项（RFC 4918 §9.1）。
+        const children =
+          c.req.header("Depth") === "0" ? [] : res.content || []
+        const items = children.map((it) => ({
           name: it.name,
           size: it.size || 0,
           isFolder: !!it.is_dir,
@@ -355,7 +395,7 @@ webdavRouter.all("/*", async (c) => {
         // 路径。少了挂载前缀，rclone / Windows 资源管理器会因「返回的 href 与请求
         // 路径对不上」丢弃全部记录（能下载但列不出目录）。见 Issue #104。
         const xml = buildWebDavPropfindResponse(davRequestPath(c), items)
-        return c.body(xml, depth === "0" ? 207 : 207, {
+        return c.body(xml, 207, {
           "Content-Type": "application/xml; charset=utf-8",
         })
       }
@@ -370,21 +410,21 @@ webdavRouter.all("/*", async (c) => {
         const { item, rawUrl } = await getItem(actualPath, ctx)
         if (!item) return c.text("Not found", 404)
         if (item.is_dir) return c.text("Is a directory", 400)
-        // 重定向到 rawRouter 实际下载；rawRouter 已处理所有驱动的下载协议
-        // （proxy/redirect/stream + Range + SSRF 防护）。
+        // 在本次 /dav 请求内直接交给 rawRouter 处理下载，不再 302 到 /api/p、/api/d。
         //
-        // 端点前缀（/p 还是 /d）与路径编码都由 getItem 决定（见
-        // op/storage.ts resolveRawUrlPrefix）：/p 受 Go canProxy() 限制，未开启
-        // 代理的存储会 403 proxy not allowed，因此不能在这里硬编码 /p。
+        // 对齐 Go server/webdav 的 GET 处理：需要代理的存储由 WebDAV 端点自己回传
+        // 文件内容；只有 webdav_policy=302_redirect 时才 302 到上游直链。此前 TS
+        // 总是先 302 到自己的 raw 端点，不跟随跳转的 WebDAV 客户端会直接失败。
         //
-        // raw 端点没有 Auth 中间件、要靠签名放行：sign_all / link_expiration /
-        // 存储级 enable_sign / 密码 meta 任一命中时，裸链接会被判 401
-        // "sign verify failed"。WebDAV 客户端（Infuse、rclone 等）不会自己补签名，
-        // 因此必须在这里签好（与 /fs/get 的处理一致，Issues #66 / #175）。
+        // 端点前缀（/p 还是 /d）与路径编码仍由 getItem 决定（见 op/storage.ts
+        // resolveRawUrlPrefix）：/p 受 Go canProxy() 限制，未开启代理的存储会 403。
+        //
+        // raw 端点靠签名放行：sign_all / link_expiration / 存储级 enable_sign 等任一
+        // 命中时裸链接会被判 401，因此转交前同样要签好（Issues #66 / #175）。
         const target = rawUrl || `/api/d${encodeDownloadPath(actualPath)}`
-        return c.redirect(
+        return dispatchRawDownload(
+          c,
           await appendDownloadSignToRawUrl(c, target, actualPath),
-          302,
         )
       }
 

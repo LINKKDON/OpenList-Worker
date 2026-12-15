@@ -93,86 +93,87 @@ const DAV_AUTH = {
 const signOf = (url: string) =>
   new URL(url, "http://localhost").searchParams.get("sign") || ""
 
-test("WebDAV GET 重定向必须带签名，且该签名能通过 raw 端点验签（Issue #175）", async () => {
-  const env: any = {}
+test("WebDAV PROPFIND Depth: 0 只返回目录自身，Depth: 1 与默认请求列出直接子项", async () => {
   const root = makeLocalRoot()
-  await saveDb(dbWith(root, [{ key: "sign_all", value: "true" }]), env)
-
+  const dir = path.join(root, "read")
+  fs.mkdirSync(path.join(dir, "FluentRead"), { recursive: true })
+  fs.writeFileSync(path.join(dir, "backup.json"), "{}")
+  await saveDb(dbWith(root), {})
   const app = appOf()
-  const res = await app.request("/dav/a.mp4", { headers: DAV_AUTH })
-  assert.equal(res.status, 302)
-
-  const location = res.headers.get("Location") || ""
-  assert.ok(
-    /^\/api\/[pd]\/local\/a\.mp4/.test(location),
-    `WebDAV must redirect to the raw endpoint, got ${location}`,
-  )
-  // 缺这一条就是 bug 本体：客户端随后拿到 401 sign verify failed
-  assert.ok(
-    /[?&]sign=/.test(location),
-    `redirect target must carry the download sign, got ${location}`,
-  )
-  assert.equal(
-    await verifyDownloadSign(env, "/local/a.mp4", signOf(location)),
-    true,
-  )
-
-  // 端到端：跟随 302（浏览器/播放器行为）不能再 401
-  const hit = await app.request(location, { method: "GET" })
-  assert.notEqual(
-    hit.status,
-    401,
-    "raw target from the WebDAV redirect must pass signature verification",
-  )
+  const self = "/dav/read/"
+  for (const depth of ["0", "1", undefined]) {
+    const headers = new Headers(DAV_AUTH)
+    if (depth) headers.set("Depth", depth)
+    const res = await app.request(self, { method: "PROPFIND", headers })
+    assert.equal(res.status, 207)
+    const xml = await res.text()
+    const hrefs = [...xml.matchAll(/<d:href>([^<]*)<\/d:href>/g)].map(
+      (match) => match[1],
+    )
+    assert.equal(hrefs[0], self)
+    assert.match(xml, /<d:resourcetype><d:collection\/><\/d:resourcetype>/)
+    assert.deepEqual(
+      hrefs.slice(1).sort(),
+      depth === "0" ? [] : [self + "FluentRead/", self + "backup.json"],
+    )
+  }
 })
 
-test("WebDAV HEAD 同样带签名（播放器常用先探测再拉流）", async () => {
-  const env: any = {}
+test("WebDAV GET 在本次请求内直接返回文件内容，签名仍能通过验签（Issue #175）", async () => {
   const root = makeLocalRoot()
-  await saveDb(dbWith(root, [{ key: "sign_all", value: "true" }]), env)
+  await saveDb(dbWith(root, [{ key: "sign_all", value: "true" }]), {})
+
+  const res = await appOf().request("/dav/a.mp4", { headers: DAV_AUTH })
+  // 不跟随跳转的 WebDAV 客户端要求在这一次请求里直接拿到内容
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("Location"), null)
+  // sign_all 打开时，没签名的转交会被 raw 端点判 401；拿到内容说明签名有效
+  assert.equal(await res.text(), "fake-mp4-bytes")
+})
+
+test("WebDAV GET 透传 Range 请求头", async () => {
+  const root = makeLocalRoot()
+  await saveDb(dbWith(root, [{ key: "sign_all", value: "true" }]), {})
+
+  const res = await appOf().request("/dav/a.mp4", {
+    headers: { ...DAV_AUTH, Range: "bytes=0-3" },
+  })
+  assert.equal(res.status, 206)
+  assert.equal(await res.text(), "fake")
+})
+
+test("WebDAV HEAD 同样直接返回，不再 302（播放器常用先探测再拉流）", async () => {
+  const root = makeLocalRoot()
+  await saveDb(dbWith(root, [{ key: "sign_all", value: "true" }]), {})
 
   const res = await appOf().request("/dav/a.mp4", {
     method: "HEAD",
     headers: DAV_AUTH,
   })
-  assert.equal(res.status, 302)
-  const location = res.headers.get("Location") || ""
-  assert.ok(/[?&]sign=/.test(location), `got ${location}`)
-  assert.equal(
-    await verifyDownloadSign(env, "/local/a.mp4", signOf(location)),
-    true,
-  )
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("Location"), null)
+  await res.text()
 })
 
-test("不需要签名时不追加 sign（保持公开直链语义）", async () => {
-  const env: any = {}
+test("不需要签名时同样直接返回内容", async () => {
   const root = makeLocalRoot()
-  await saveDb(dbWith(root), env)
+  await saveDb(dbWith(root), {})
 
   const res = await appOf().request("/dav/a.mp4", { headers: DAV_AUTH })
-  assert.equal(res.status, 302)
-  const location = res.headers.get("Location") || ""
-  assert.equal(
-    /[?&]sign=/.test(location),
-    false,
-    `public path keeps a bare raw url, got ${location}`,
-  )
+  assert.equal(res.status, 200)
+  assert.equal(await res.text(), "fake-mp4-bytes")
 })
 
-test("被篡改的签名仍应 401（对照，证明断言有效）", async () => {
-  const env: any = {}
+test("sign_all 下裸链接和被篡改的签名仍应 401（对照，证明上面的断言有效）", async () => {
   const root = makeLocalRoot()
-  await saveDb(dbWith(root, [{ key: "sign_all", value: "true" }]), env)
+  await saveDb(dbWith(root, [{ key: "sign_all", value: "true" }]), {})
 
-  const res = await appOf().request("/dav/a.mp4", { headers: DAV_AUTH })
-  const location = res.headers.get("Location") || ""
-  const sign = signOf(location)
-  const tampered = sign.slice(0, -1) + (sign.endsWith("a") ? "b" : "a")
-  const hit = await appOf().request(
-    `${location.split("?")[0]}?sign=${encodeURIComponent(tampered)}`,
-    { method: "GET" },
-  )
-  assert.equal(hit.status, 401)
+  const app = appOf()
+  for (const url of ["/api/d/local/a.mp4", "/api/d/local/a.mp4?sign=bad"]) {
+    const hit = await app.request(url, { method: "GET" })
+    assert.equal(hit.status, 401, url)
+    await hit.text()
+  }
 })
 
 test("cleanup", () => {

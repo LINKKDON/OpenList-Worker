@@ -7,7 +7,7 @@
 // 用户填入的值会成为该 Worker 的 Secret，后续更新不会被覆盖。
 // =============================================================================
 {
-  "name": "openlist-tsworkers",
+  "name": "openlist-worker",
   "main": "src/backend/worker.ts",
 
   // iconv-lite 只有 FTP 驱动在用，而 Workers 没有 TCP socket、FTP 驱动不可用。
@@ -118,7 +118,7 @@
   // ===========================================================================
   //
   // ▶ 方案 A：KV（默认启用，免费额度大、最通用）
-  //  "kv_namespaces": [{ "binding": "KV" }],
+  "kv_namespaces": [{ "binding": "KV", "id": "dc8a0ec48e9d4cd68da7ebd5d490987c" }],
   //
   // ▶ 方案 B：D1（关系型，可与 Go 后端共享库）
   // "d1_databases": [
